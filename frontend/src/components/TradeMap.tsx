@@ -225,6 +225,7 @@ export default function TradeMap({
     let disposed = false;
 
     const map = new MapLibreMap({
+      renderWorldCopies: false,
       container: mapContainerRef.current,
       style: DARK_MAP_STYLE,
       center: [42, 20],

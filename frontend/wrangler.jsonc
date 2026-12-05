@@ -14,7 +14,6 @@
 			"binding": "DB",
 			"database_name": "geoterminal",
 			"database_id": "bc4315ea-c8ea-4b5f-af64-c0bff7381ec5",
-			"preview_database_id": "00000000-0000-0000-0000-000000000000",
 			"migrations_dir": "./migrations"
 		}
 	]

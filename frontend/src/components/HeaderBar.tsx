@@ -1,3 +1,4 @@
+import Glossary from "../Glossary";
 import { BookOpen, Calendar, Clock, Globe2, AlertTriangle } from "lucide-react";
 import type { DashboardFilters } from "../hooks/useUrlFilters";
 import type { CommoditySummary, CountryRow, MetaResponse } from "../types/api";
@@ -126,6 +127,9 @@ export default function HeaderBar({
             <BookOpen className="h-3.5 w-3.5" />
             <span>Methodology &amp; Sources</span>
           </button>
+          <div className="mt-3.5">
+            <Glossary />
+          </div>
         </div>
       </div>
     </header>
