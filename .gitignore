@@ -31,3 +31,10 @@ logs/
 *.log
 .DS_Store
 Thumbs.db
+
+# Pipeline caches and generated artifacts
+pipeline/.cache/
+pipeline/output/
+.pytest_cache/
+**/.pytest_cache/
+

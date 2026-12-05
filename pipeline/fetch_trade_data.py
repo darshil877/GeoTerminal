@@ -1,111 +1,530 @@
+import argparse
 import json
-import time
-import requests
-import pandas as pd
-from config import PROJECT_NAME, COMMODITIES, REPORTERS, CHOKEPOINT_ROUTES
+import logging
+from datetime import datetime, timezone
+from typing import Any
 
-BASE_COMTRADE_URL = "https://comtradeapi.un.org/public/v1/preview/C/A/HS"
+from comtrade_client import ComtradeClient
+from config import (
+    CHOKEPOINT_BASELINE_END,
+    CHOKEPOINT_BASELINE_START,
+    COMMODITIES,
+    LATEST_N_YEARS,
+    OUTPUT_DIR,
+    PORTWATCH_KEEP_DAYS,
+    PROJECT_NAME,
+    REPORTERS,
+    ROUTE_MAPPING_FILE,
+    TARGET_YEARS,
+    TOP_SUPPLIERS_LIMIT,
+)
+from metrics import (
+    compute_composite_risk,
+    compute_hhi,
+    compute_import_to_gdp,
+    compute_partner_shares,
+    filter_bilateral_rows,
+    load_route_mapping,
+    resolve_route_exposure,
+)
+from portwatch_client import PortWatchClient
+from worldbank_client import WorldBankClient
 
-def fetch_gdp_data():
-    url = "https://api.worldbank.org/v2/country/IND;USA;CHN;JPN;KOR;DEU;GBR;SAU;ARE;AUS/indicator/NY.GDP.MKTP.CD?format=json&mrnev=1"
-    resp = requests.get(url, timeout=20)
-    resp.raise_for_status()
-    data = resp.json()[1]
-    return {item["countryiso3code"]: item["value"] for item in data if item["value"]}
+logging.basicConfig(
+    level=logging.INFO,
+    format="%(asctime)s [%(levelname)s] %(name)s: %(message)s",
+)
+logger = logging.getLogger(PROJECT_NAME)
 
-def fetch_comtrade_imports(reporter_code, cmd_code, period="2024"):
-    params = {
-        "reporterCode": reporter_code,
-        "period": period,
-        "cmdCode": cmd_code,
-        "flowCode": "M",
-        "partner2Code": "0",
-        "motCode": "0",
-        "customsCode": "C00"
-    }
-    resp = requests.get(BASE_COMTRADE_URL, params=params, timeout=30)
-    resp.raise_for_status()
-    return resp.json().get("data", [])
+TEMPORAL_DISCREPANCY_NOTE = (
+    "Annual UN Comtrade trade values (trade_year) are historical calendar-year totals "
+    "and do NOT reflect current IMF PortWatch shipping flows (chokepoint_latest_date)."
+)
 
-def build_risk_dataset():
-    print(f"[{PROJECT_NAME}] Fetching World Bank GDP data...")
-    gdp_map = fetch_gdp_data()
-    output = {"project": PROJECT_NAME, "commodities": {}, "arcs": []}
 
-    for cmd_code, meta in COMMODITIES.items():
-        country_profiles = []
+def inspect_and_aggregate_year(
+    rows_for_year: list[dict[str, Any]],
+    reporter_iso3: str,
+    reporter_name: str,
+    reporter_coords: tuple[float, float],
+    cmd_code: str,
+    cmd_meta: dict[str, Any],
+    trade_year: str,
+    gdp_map: dict[tuple[str, str], float],
+    partner_ref: dict[int, dict[str, Any]],
+    aggregate_codes: set[int],
+    wb_coords: dict[str, dict[str, Any]],
+    route_lookup: dict[tuple[str, str, str], dict[str, Any]],
+    chokepoint_latest_date: str | None = None,
+) -> dict[str, Any]:
+    """Compute shares, HHI (over ALL bilateral partners), GDP ratio, and commodity-aware route exposure."""
+    filtered = filter_bilateral_rows(rows_for_year, extra_aggregate_codes=aggregate_codes)
 
-        for rep_code, rep_info in REPORTERS.items():
-            print(f"[{PROJECT_NAME}] Fetching {meta['name']} imports for {rep_info['name']}...")
-            try:
-                rows = fetch_comtrade_imports(rep_code, cmd_code, period="2024")
-                time.sleep(1.5)
-            except Exception as e:
-                print(f"[{PROJECT_NAME}] Error fetching {rep_info['iso3']} - {cmd_code}: {e}")
-                continue
-
-            bilateral = [
-                r for r in rows
-                if r.get("partnerCode") != 0 and (r.get("primaryValue") or 0) > 0
-            ]
-            if not bilateral:
-                continue
-
-            df = pd.DataFrame(bilateral)
-            df = df.groupby("partnerCode", as_index=False)["primaryValue"].sum()
-            total_imports = df["primaryValue"].sum()
-            df["share_pct"] = (df["primaryValue"] / total_imports) * 100
-            hhi = round((df["share_pct"] ** 2).sum(), 2)
-
-            top_suppliers = df.sort_values("primaryValue", ascending=False).head(5)
-            suppliers_list = []
-
-            for _, row in top_suppliers.iterrows():
-                p_code = str(int(row["partnerCode"]))
-                if p_code in REPORTERS:
-                    exp_info = REPORTERS[p_code]
-                    chokepoints = CHOKEPOINT_ROUTES.get((exp_info["iso3"], rep_info["iso3"]), ["Open Ocean / Direct"])
-                    suppliers_list.append({
-                        "exporter_iso3": exp_info["iso3"],
-                        "exporter_name": exp_info["name"],
-                        "value_usd": round(row["primaryValue"], 2),
-                        "share_pct": round(row["share_pct"], 2),
-                        "chokepoints": chokepoints
-                    })
-                    output["arcs"].append({
-                        "commodity_code": cmd_code,
-                        "commodity_name": meta["name"],
-                        "source": [exp_info["lon"], exp_info["lat"]],
-                        "target": [rep_info["lon"], rep_info["lat"]],
-                        "exporter": exp_info["iso3"],
-                        "importer": rep_info["iso3"],
-                        "value_usd": round(row["primaryValue"], 2),
-                        "share_pct": round(row["share_pct"], 2),
-                        "chokepoints": chokepoints,
-                        "importer_hhi": hhi
-                    })
-
-            gdp = gdp_map.get(rep_info["iso3"], 1)
-            import_gdp_ratio = round((total_imports / gdp) * 100, 4)
-
-            country_profiles.append({
-                "iso3": rep_info["iso3"],
-                "name": rep_info["name"],
-                "total_imports_usd": round(total_imports, 2),
-                "hhi_score": hhi,
-                "import_to_gdp_pct": import_gdp_ratio,
-                "top_suppliers": suppliers_list
-            })
-
-        output["commodities"][cmd_code] = {
-            "name": meta["name"],
-            "sector": meta["sector"],
-            "countries": sorted(country_profiles, key=lambda x: x["hhi_score"], reverse=True)
+    if not filtered.partner_totals:
+        return {
+            "status": "no_data",
+            "reason": (
+                f"No positive bilateral partner rows after filtering total rows "
+                f"(raw_rows={filtered.raw_row_count}, dropped_breakdown={filtered.dropped_breakdown_rows}, "
+                f"dropped_aggregates={filtered.dropped_aggregate_rows})"
+            ),
+            "trade_year": trade_year,
+            "diagnostics": {
+                "raw_row_count": filtered.raw_row_count,
+                "kept_row_count": filtered.kept_row_count,
+                "dropped_breakdown_rows": filtered.dropped_breakdown_rows,
+                "dropped_aggregate_rows": filtered.dropped_aggregate_rows,
+                "distinct_partner2_codes": filtered.distinct_partner2_codes,
+                "distinct_mot_codes": filtered.distinct_mot_codes,
+                "distinct_customs_codes": filtered.distinct_customs_codes,
+                "world_reported_usd": filtered.world_reported_usd,
+            },
         }
 
-    with open("trade_network.json", "w") as f:
-        json.dump(output, f, indent=2)
-    print(f"[{PROJECT_NAME}] DONE! Saved trade_network.json successfully.")
+    total_imports, shares = compute_partner_shares(filtered.partner_totals)
+    hhi = compute_hhi(shares)
+
+    gdp_usd = gdp_map.get((reporter_iso3, trade_year))
+    gdp_year = trade_year if gdp_usd is not None else None
+    import_to_gdp_pct, gdp_reason = compute_import_to_gdp(
+        total_imports, gdp_usd, trade_year=trade_year, gdp_year=gdp_year
+    )
+
+    sorted_partners = sorted(
+        filtered.partner_totals.items(), key=lambda kv: kv[1], reverse=True
+    )
+
+    all_partners: list[dict[str, Any]] = []
+    primary_cp_value = 0.0
+    alternative_cp_value = 0.0
+    unknown_route_value = 0.0
+    mapped_primary_value = 0.0
+
+    for p_code, val_usd in sorted_partners:
+        p_meta = partner_ref.get(p_code, {})
+        p_iso3 = (p_meta.get("iso3") or f"P{p_code}").strip()
+        p_name = p_meta.get("name") or f"Partner {p_code}"
+        coord = wb_coords.get(p_iso3)
+        route = resolve_route_exposure(
+            p_iso3, reporter_iso3, route_lookup, commodity_code=cmd_code
+        )
+
+        if route["route_status"] == "Mapped":
+            mapped_primary_value += val_usd
+            if route["chokepoints"]:
+                primary_cp_value += val_usd
+        elif route["route_status"] == "Alternative routes":
+            alternative_cp_value += val_usd
+        else:
+            unknown_route_value += val_usd
+
+        all_partners.append({
+            "exporter_code": p_code,
+            "exporter_iso3": p_iso3,
+            "exporter_name": p_name,
+            "exporter_lat": coord["lat"] if coord else None,
+            "exporter_lon": coord["lon"] if coord else None,
+            "coord_source": coord["coord_source"] if coord else "Unavailable",
+            "value_usd": round(val_usd, 2),
+            "share_pct": round(shares[p_code], 4),
+            "chokepoints": route["chokepoints"],
+            "alternative_routes": route["alternative_routes"],
+            "route_status": route["route_status"],
+            "route_label": route["label"],
+            "transport_mode": route["transport_mode"],
+            "assumption_note": route["assumption_note"],
+        })
+
+    # Only primary confirmed chokepoint corridors enter chokepoint_exposed_share
+    # so alternative routes are NEVER counted 100% against every chokepoint.
+    primary_cp_share = (primary_cp_value / total_imports) if total_imports > 0 else None
+    composite_risk = compute_composite_risk(
+        hhi_score=hhi,
+        import_to_gdp_pct=import_to_gdp_pct,
+        chokepoint_exposed_share=primary_cp_share,
+    )
+
+    world_diff_pct = None
+    if filtered.world_reported_usd and filtered.world_reported_usd > 0:
+        world_diff_pct = round(
+            ((total_imports - filtered.world_reported_usd) / filtered.world_reported_usd) * 100.0,
+            4,
+        )
+
+    return {
+        "status": "ok",
+        "reason": None,
+        "iso3": reporter_iso3,
+        "name": reporter_name,
+        "lat": reporter_coords[0],
+        "lon": reporter_coords[1],
+        "commodity_code": cmd_code,
+        "commodity_name": cmd_meta["name"],
+        "sector": cmd_meta["sector"],
+        "trade_year": trade_year,
+        "gdp_year": gdp_year,
+        "gdp_usd": round(gdp_usd, 2) if gdp_usd is not None else None,
+        "gdp_note": gdp_reason,
+        "chokepoint_latest_date": chokepoint_latest_date,
+        "temporal_discrepancy_note": TEMPORAL_DISCREPANCY_NOTE,
+        "total_imports_usd": round(total_imports, 2),
+        "world_reported_usd": (
+            round(filtered.world_reported_usd, 2)
+            if filtered.world_reported_usd is not None
+            else None
+        ),
+        "world_diff_pct": world_diff_pct,
+        "partner_count": len(all_partners),
+        "hhi_score": hhi,
+        "import_to_gdp_pct": import_to_gdp_pct,
+        "chokepoint_exposed_share_pct": (
+            round(primary_cp_share * 100.0, 2) if primary_cp_share is not None else None
+        ),
+        "alternative_route_share_pct": (
+            round((alternative_cp_value / total_imports) * 100.0, 2) if total_imports > 0 else 0.0
+        ),
+        "unknown_route_share_pct": (
+            round((unknown_route_value / total_imports) * 100.0, 2) if total_imports > 0 else 0.0
+        ),
+        "unknown_route_usd": round(unknown_route_value, 2),
+        "mapped_route_coverage_pct": (
+            round((mapped_primary_value / total_imports) * 100.0, 2) if total_imports > 0 else 0.0
+        ),
+        "composite_risk": composite_risk,
+        "top_suppliers": all_partners[:TOP_SUPPLIERS_LIMIT],
+        "all_partners": all_partners,
+        "diagnostics": {
+            "raw_row_count": filtered.raw_row_count,
+            "kept_row_count": filtered.kept_row_count,
+            "dropped_breakdown_rows": filtered.dropped_breakdown_rows,
+            "dropped_aggregate_rows": filtered.dropped_aggregate_rows,
+            "excluded_aggregates": filtered.excluded_aggregates,
+            "distinct_partner2_codes": filtered.distinct_partner2_codes,
+            "distinct_mot_codes": filtered.distinct_mot_codes,
+            "distinct_customs_codes": filtered.distinct_customs_codes,
+        },
+    }
+
+
+def estimate_d1_rows_written(dataset: dict[str, Any]) -> dict[str, Any]:
+    """
+    Estimate Cloudflare D1 rows written for full seed load, including index entries.
+    In SQLite/D1, every row insert writes 1 table row + 1 index entry per secondary index.
+    """
+    countries_rows = len(dataset.get("reporters", {}))
+    # Plus unique partner countries stored in countries table
+    partner_isos = {
+        p["exporter_iso3"]
+        for prof in dataset.get("profiles", [])
+        for p in prof.get("all_partners", [])
+    }
+    total_country_rows = len(set(v["iso3"] for v in dataset.get("reporters", {}).values()) | partner_isos)
+    commodities_rows = len(dataset.get("commodities", {}))
+    # trade_flows: top_suppliers / all_partners per profile (e.g. storing all_partners or top N)
+    trade_flow_rows = sum(len(prof.get("all_partners", [])) for prof in dataset.get("profiles", []))
+    country_gdp_rows = len(dataset.get("profiles", []))  # reporter-year-commodity summary / GDP rows
+    chokepoint_rows = len(dataset.get("chokepoints", []))
+    chokepoint_daily_rows = len(dataset.get("chokepoint_daily", []))
+    route_mapping_rows = len(json.loads(ROUTE_MAPPING_FILE.read_text(encoding="utf-8")).get("routes", []))
+    ingestion_run_rows = len(dataset.get("ingestion_statuses", []))
+
+    # Table row counts + planned secondary indexes per table:
+    # countries (0 extra indexes beyond PK), commodities (0),
+    # trade_flows (2 indexes: importer+commodity+year, exporter),
+    # country_gdp (0 extra beyond composite PK),
+    # chokepoints (0 extra beyond PK),
+    # chokepoint_daily (1 index: date),
+    # route_mapping (1 index: origin+dest),
+    # ingestion_runs (1 index: status)
+    breakdown = {
+        "countries": {"rows": total_country_rows, "indexes": 0, "total_writes": total_country_rows},
+        "commodities": {"rows": commodities_rows, "indexes": 0, "total_writes": commodities_rows},
+        "trade_flows": {"rows": trade_flow_rows, "indexes": 2, "total_writes": trade_flow_rows * 3},
+        "country_metrics_gdp": {"rows": country_gdp_rows, "indexes": 1, "total_writes": country_gdp_rows * 2},
+        "chokepoints": {"rows": chokepoint_rows, "indexes": 0, "total_writes": chokepoint_rows},
+        "chokepoint_daily": {"rows": chokepoint_daily_rows, "indexes": 1, "total_writes": chokepoint_daily_rows * 2},
+        "route_mapping": {"rows": route_mapping_rows, "indexes": 1, "total_writes": route_mapping_rows * 2},
+        "ingestion_runs": {"rows": ingestion_run_rows, "indexes": 1, "total_writes": ingestion_run_rows * 2},
+    }
+    total_table_rows = sum(v["rows"] for v in breakdown.values())
+    total_writes_with_indexes = sum(v["total_writes"] for v in breakdown.values())
+    return {
+        "total_table_rows": total_table_rows,
+        "total_writes_including_indexes": total_writes_with_indexes,
+        "free_tier_daily_limit": 100000,
+        "pct_of_daily_limit": round((total_writes_with_indexes / 100000.0) * 100.0, 2),
+        "by_table": breakdown,
+    }
+
+
+def run_small_test(refresh: bool = False) -> dict[str, Any]:
+    logger.info("Starting SMALL verification test (IND, JPN, HS 270900 + ARE/SAU check)...")
+    comtrade = ComtradeClient(refresh=refresh)
+    wb = WorldBankClient(refresh=refresh)
+    portwatch = PortWatchClient(refresh=refresh)
+
+    partner_ref, aggregate_codes, pa_retrieved = comtrade.fetch_partner_areas()
+    wb_coords, coords_retrieved = wb.fetch_country_coordinates()
+    gdp_map, gdp_retrieved = wb.fetch_gdp_series(["IND", "JPN", "ARE", "SAU"])
+    route_lookup = load_route_mapping(ROUTE_MAPPING_FILE)
+    pw_data = portwatch.build_chokepoint_dataset(
+        baseline_start=CHOKEPOINT_BASELINE_START,
+        baseline_end=CHOKEPOINT_BASELINE_END,
+        keep_days=PORTWATCH_KEEP_DAYS,
+    )
+
+    test_reporters = {"699": REPORTERS["699"], "392": REPORTERS["392"]}
+    test_year = "2024"
+    cmd_code = "270900"
+    cmd_meta = COMMODITIES[cmd_code]
+
+    results: dict[str, Any] = {}
+    for rep_code, rep_info in test_reporters.items():
+        resp = comtrade.fetch_annual_imports(rep_code, cmd_code, [test_year])
+        rows = resp["rows"]
+        profile = inspect_and_aggregate_year(
+            rows_for_year=rows,
+            reporter_iso3=rep_info["iso3"],
+            reporter_name=rep_info["name"],
+            reporter_coords=(rep_info["lat"], rep_info["lon"]),
+            cmd_code=cmd_code,
+            cmd_meta=cmd_meta,
+            trade_year=test_year,
+            gdp_map=gdp_map,
+            partner_ref=partner_ref,
+            aggregate_codes=aggregate_codes,
+            wb_coords=wb_coords,
+            route_lookup=route_lookup,
+            chokepoint_latest_date=pw_data["latest_observation_date"],
+        )
+        results[rep_info["iso3"]] = {
+            "comtrade_meta": {
+                "count": resp["count"],
+                "raw_rows_returned": len(rows),
+                "truncated": resp["truncated"],
+                "from_cache": resp["from_cache"],
+                "retrieved_at": resp["retrieved_at"],
+            },
+            "sample_raw_rows": rows[:5],
+            "profile": profile,
+        }
+
+    are_sau_check: dict[str, Any] = {}
+    for rep_code in ("784", "682"):
+        rep_info = REPORTERS[rep_code]
+        try:
+            resp = comtrade.fetch_annual_imports(rep_code, cmd_code, TARGET_YEARS)
+            years_present = sorted({str(r.get("period")) for r in resp["rows"] if r.get("period")})
+            are_sau_check[rep_info["iso3"]] = {
+                "status": "ok" if resp["rows"] else "no_data",
+                "years_checked": TARGET_YEARS,
+                "years_with_rows": years_present,
+                "raw_row_count": len(resp["rows"]),
+                "sample_row": resp["rows"][0] if resp["rows"] else None,
+            }
+        except Exception as exc:
+            are_sau_check[rep_info["iso3"]] = {"status": "failed", "reason": str(exc)}
+
+    summary = {
+        "mode": "small_test",
+        "generated_at": datetime.now(timezone.utc).isoformat(),
+        "temporal_discrepancy_note": TEMPORAL_DISCREPANCY_NOTE,
+        "sources": {
+            "comtrade_partner_areas_retrieved_at": pa_retrieved,
+            "worldbank_coords_retrieved_at": coords_retrieved,
+            "worldbank_gdp_retrieved_at": gdp_retrieved,
+            "portwatch_metadata_retrieved_at": pw_data["metadata_retrieved_at"],
+            "portwatch_daily_retrieved_at": pw_data["daily_retrieved_at"],
+        },
+        "trade_results": results,
+        "are_sau_audit": are_sau_check,
+        "portwatch_summary": {
+            "chokepoint_count": len(pw_data["chokepoints"]),
+            "daily_rows_retained": len(pw_data["daily_rows"]),
+            "latest_observation_date": pw_data["latest_observation_date"],
+            "baseline_period": pw_data["baseline_period"],
+            "sample_chokepoints": [
+                cp for cp in pw_data["chokepoints"]
+                if cp["portname"] in ("Strait of Hormuz", "Bab el-Mandeb Strait", "Suez Canal", "Malacca Strait")
+            ],
+        },
+    }
+
+    OUTPUT_DIR.mkdir(parents=True, exist_ok=True)
+    out_file = OUTPUT_DIR / "small_test_report.json"
+    out_file.write_text(json.dumps(summary, indent=2), encoding="utf-8")
+    logger.info("Saved small test report to %s", out_file)
+    return summary
+
+
+def run_full_pipeline(refresh: bool = False) -> dict[str, Any]:
+    logger.info(
+        "Starting FULL pipeline (%d reporters x %d commodities x %s)...",
+        len(REPORTERS),
+        len(COMMODITIES),
+        TARGET_YEARS,
+    )
+    comtrade = ComtradeClient(refresh=refresh)
+    wb = WorldBankClient(refresh=refresh)
+    portwatch = PortWatchClient(refresh=refresh)
+
+    calls_before = comtrade.quota_tracker.get_used_today()
+
+    partner_ref, aggregate_codes, pa_retrieved = comtrade.fetch_partner_areas()
+    wb_coords, coords_retrieved = wb.fetch_country_coordinates()
+    iso3_list = [info["iso3"] for info in REPORTERS.values()]
+    gdp_map, gdp_retrieved = wb.fetch_gdp_series(iso3_list)
+    route_lookup = load_route_mapping(ROUTE_MAPPING_FILE)
+    pw_data = portwatch.build_chokepoint_dataset()
+
+    ingestion_statuses: list[dict[str, Any]] = []
+    profiles: list[dict[str, Any]] = []
+    truncated_calls: list[dict[str, Any]] = []
+    actual_latest_years: dict[str, str] = {}
+
+    for cmd_code, cmd_meta in COMMODITIES.items():
+        for rep_code, rep_info in REPORTERS.items():
+            try:
+                resp = comtrade.fetch_annual_imports(rep_code, cmd_code, TARGET_YEARS)
+                if resp.get("truncated"):
+                    truncated_calls.append({
+                        "iso3": rep_info["iso3"],
+                        "commodity_code": cmd_code,
+                        "count": resp.get("count"),
+                    })
+
+                rows_by_year: dict[str, list[dict[str, Any]]] = {}
+                for r in resp["rows"]:
+                    yr = str(r.get("period") or "").strip()
+                    if yr:
+                        rows_by_year.setdefault(yr, []).append(r)
+
+                available_years = sorted(rows_by_year.keys(), reverse=True)[:LATEST_N_YEARS]
+                if available_years:
+                    actual_latest_years[f"{rep_info['iso3']}:{cmd_code}"] = available_years[0]
+
+                for yr in TARGET_YEARS:
+                    if yr not in rows_by_year:
+                        ingestion_statuses.append({
+                            "reporter_code": rep_code,
+                            "iso3": rep_info["iso3"],
+                            "commodity_code": cmd_code,
+                            "year": yr,
+                            "status": "no_data",
+                            "reason": f"UN Comtrade returned 0 rows for period {yr}",
+                            "retrieved_at": resp["retrieved_at"],
+                        })
+                        continue
+
+                    if yr not in available_years:
+                        continue
+
+                    profile = inspect_and_aggregate_year(
+                        rows_for_year=rows_by_year[yr],
+                        reporter_iso3=rep_info["iso3"],
+                        reporter_name=rep_info["name"],
+                        reporter_coords=(rep_info["lat"], rep_info["lon"]),
+                        cmd_code=cmd_code,
+                        cmd_meta=cmd_meta,
+                        trade_year=yr,
+                        gdp_map=gdp_map,
+                        partner_ref=partner_ref,
+                        aggregate_codes=aggregate_codes,
+                        wb_coords=wb_coords,
+                        route_lookup=route_lookup,
+                        chokepoint_latest_date=pw_data["latest_observation_date"],
+                    )
+                    profile["is_actual_latest_year"] = (yr == available_years[0])
+                    profile["actual_latest_year"] = available_years[0]
+
+                    ingestion_statuses.append({
+                        "reporter_code": rep_code,
+                        "iso3": rep_info["iso3"],
+                        "commodity_code": cmd_code,
+                        "year": yr,
+                        "status": profile["status"],
+                        "reason": profile.get("reason"),
+                        "retrieved_at": resp["retrieved_at"],
+                    })
+                    if profile["status"] == "ok":
+                        profiles.append(profile)
+            except Exception as exc:
+                logger.error(
+                    "Failed Comtrade fetch for %s (%s) / %s: %s",
+                    rep_info["iso3"],
+                    rep_code,
+                    cmd_code,
+                    exc,
+                )
+                for yr in TARGET_YEARS:
+                    ingestion_statuses.append({
+                        "reporter_code": rep_code,
+                        "iso3": rep_info["iso3"],
+                        "commodity_code": cmd_code,
+                        "year": yr,
+                        "status": "failed",
+                        "reason": str(exc),
+                        "retrieved_at": datetime.now(timezone.utc).isoformat(),
+                    })
+
+    calls_after = comtrade.quota_tracker.get_used_today()
+
+    dataset = {
+        "project": PROJECT_NAME,
+        "generated_at": datetime.now(timezone.utc).isoformat(),
+        "temporal_discrepancy_note": TEMPORAL_DISCREPANCY_NOTE,
+        "sources": {
+            "comtrade": {
+                "endpoint": "https://comtradeapi.un.org/data/v1/get/C/A/HS",
+                "partner_areas_retrieved_at": pa_retrieved,
+                "calls_used_this_run": calls_after - calls_before,
+                "calls_used_today": calls_after,
+                "daily_limit": comtrade.quota_tracker.daily_limit,
+                "truncated_responses": truncated_calls,
+            },
+            "worldbank": {
+                "indicator": "NY.GDP.MKTP.CD",
+                "gdp_retrieved_at": gdp_retrieved,
+                "coords_retrieved_at": coords_retrieved,
+            },
+            "portwatch": {
+                "source": pw_data["source"],
+                "metadata_retrieved_at": pw_data["metadata_retrieved_at"],
+                "daily_retrieved_at": pw_data["daily_retrieved_at"],
+                "latest_observation_date": pw_data["latest_observation_date"],
+                "baseline_period": pw_data["baseline_period"],
+            },
+        },
+        "commodities": COMMODITIES,
+        "reporters": REPORTERS,
+        "actual_latest_years": actual_latest_years,
+        "profiles": profiles,
+        "chokepoints": pw_data["chokepoints"],
+        "chokepoint_daily": pw_data["daily_rows"],
+        "ingestion_statuses": ingestion_statuses,
+    }
+    dataset["d1_write_estimate"] = estimate_d1_rows_written(dataset)
+
+    OUTPUT_DIR.mkdir(parents=True, exist_ok=True)
+    out_file = OUTPUT_DIR / "geoterminal_dataset.json"
+    out_file.write_text(json.dumps(dataset, indent=2), encoding="utf-8")
+    logger.info("Saved full dataset to %s (%d ok profiles)", out_file, len(profiles))
+    return dataset
+
+
+def main() -> None:
+    parser = argparse.ArgumentParser(description="GeoTerminal real-data ingestion pipeline")
+    group = parser.add_mutually_exclusive_group(required=True)
+    group.add_argument("--test-small", action="store_true", help="Run small test (IND, JPN, 270900, 1 year + ARE/SAU)")
+    group.add_argument("--full", action="store_true", help="Run full 15x8x3 pipeline")
+    parser.add_argument("--refresh", action="store_true", help="Ignore local raw cache and re-fetch")
+    args = parser.parse_args()
+
+    if args.test_small:
+        run_small_test(refresh=args.refresh)
+    else:
+        run_full_pipeline(refresh=args.refresh)
+
 
 if __name__ == "__main__":
-    build_risk_dataset()
+    main()
