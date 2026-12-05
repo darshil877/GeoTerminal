@@ -3,7 +3,7 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
-from export_d1_sql import generate_incremental_sql
+from export_d1_sql import default_manifest_for_target, generate_incremental_sql
 
 
 def _sample_dataset():
@@ -112,3 +112,11 @@ def test_incremental_export_skips_unchanged_rows(tmp_path):
     assert third["changed_rows"] == 1
     assert third["changed_by_table"]["chokepoint_daily"] == 1
     assert third["skipped_unchanged_rows"] == 9
+
+
+def test_local_and_remote_manifests_are_separate():
+    local_m = default_manifest_for_target("local")
+    remote_m = default_manifest_for_target("remote")
+    assert local_m != remote_m
+    assert local_m.name == "d1_manifest_local.json"
+    assert remote_m.name == "d1_manifest_remote.json"

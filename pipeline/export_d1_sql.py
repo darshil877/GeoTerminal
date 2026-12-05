@@ -15,7 +15,10 @@ logger = logging.getLogger(f"{PROJECT_NAME}.d1_export")
 
 DEFAULT_DATASET_PATH = OUTPUT_DIR / "geoterminal_dataset.json"
 DEFAULT_SQL_DIR = OUTPUT_DIR / "d1_sql"
-DEFAULT_MANIFEST_PATH = OUTPUT_DIR / "d1_manifest.json"
+
+
+def default_manifest_for_target(target: str) -> Path:
+    return OUTPUT_DIR / f"d1_manifest_{target}.json"
 
 
 def sql_literal(val: Any) -> str:
@@ -421,18 +424,20 @@ def main() -> None:
     parser = argparse.ArgumentParser(description="Export GeoTerminal dataset to incremental D1 SQL batches")
     parser.add_argument("--dataset", type=Path, default=DEFAULT_DATASET_PATH)
     parser.add_argument("--sql-dir", type=Path, default=DEFAULT_SQL_DIR)
-    parser.add_argument("--manifest", type=Path, default=DEFAULT_MANIFEST_PATH)
+    parser.add_argument("--target", choices=["local", "remote"], default="local")
+    parser.add_argument("--manifest", type=Path, default=None)
     parser.add_argument("--batch-size", type=int, default=500)
     parser.add_argument("--full-seed", action="store_true", help="Ignore manifest and emit all rows")
     args = parser.parse_args()
 
+    manifest_path = args.manifest or default_manifest_for_target(args.target)
     dataset = json.loads(args.dataset.read_text(encoding="utf-8"))
     route_mapping_raw = json.loads(ROUTE_MAPPING_FILE.read_text(encoding="utf-8"))
     report = generate_incremental_sql(
         dataset=dataset,
         route_mapping_raw=route_mapping_raw,
-        sql_dir=args.sql_dir,
-        manifest_path=args.manifest,
+        sql_dir=args.sql_dir / args.target if args.sql_dir == DEFAULT_SQL_DIR else args.sql_dir,
+        manifest_path=manifest_path,
         batch_size=args.batch_size,
         ignore_manifest=args.full_seed,
     )
