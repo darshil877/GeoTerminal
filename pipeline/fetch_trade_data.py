@@ -9,6 +9,7 @@ from config import (
     CHOKEPOINT_BASELINE_END,
     CHOKEPOINT_BASELINE_START,
     COMMODITIES,
+    HHI_MIN_COVERAGE_PCT,
     LATEST_N_YEARS,
     OUTPUT_DIR,
     PORTWATCH_KEEP_DAYS,
@@ -20,9 +21,9 @@ from config import (
 )
 from metrics import (
     compute_composite_risk,
-    compute_hhi,
     compute_import_to_gdp,
     compute_partner_shares,
+    evaluate_hhi,
     filter_bilateral_rows,
     load_route_mapping,
     resolve_route_exposure,
@@ -57,14 +58,22 @@ def inspect_and_aggregate_year(
     route_lookup: dict[tuple[str, str, str], dict[str, Any]],
     chokepoint_latest_date: str | None = None,
 ) -> dict[str, Any]:
-    """Compute shares, HHI (over ALL bilateral partners), GDP ratio, and commodity-aware route exposure."""
+    """
+    Use partnerCode=0 World total for total_imports_usd and import-to-GDP.
+    Keep named_partner_total_usd and coverage_pct, mark HHI unavailable below 95% coverage,
+    and preserve confidential_partners rows (e.g. Germany LNG) with their World total.
+    """
     filtered = filter_bilateral_rows(rows_for_year, extra_aggregate_codes=aggregate_codes)
 
-    if not filtered.partner_totals:
+    world_total = filtered.world_reported_usd
+    named_sum = sum(filtered.partner_totals.values())
+    has_world_total = world_total is not None and world_total > 0
+
+    if not filtered.partner_totals and not has_world_total:
         return {
             "status": "no_data",
             "reason": (
-                f"No positive bilateral partner rows after filtering total rows "
+                f"No World total and no positive bilateral partner rows after filtering "
                 f"(raw_rows={filtered.raw_row_count}, dropped_breakdown={filtered.dropped_breakdown_rows}, "
                 f"dropped_aggregates={filtered.dropped_aggregate_rows})"
             ),
@@ -81,8 +90,15 @@ def inspect_and_aggregate_year(
             },
         }
 
-    total_imports, shares = compute_partner_shares(filtered.partner_totals)
-    hhi = compute_hhi(shares)
+    total_imports, named_total, coverage_pct, shares_of_total, shares_of_named = compute_partner_shares(
+        filtered.partner_totals, world_total_usd=world_total
+    )
+    undisclosed_usd = max(0.0, round(total_imports - named_total, 2))
+    undisclosed_share_pct = max(0.0, round(100.0 - coverage_pct, 4))
+
+    hhi, hhi_status, hhi_reason = evaluate_hhi(
+        shares_of_named, coverage_pct, min_coverage_pct=HHI_MIN_COVERAGE_PCT
+    )
 
     gdp_usd = gdp_map.get((reporter_iso3, trade_year))
     gdp_year = trade_year if gdp_usd is not None else None
@@ -126,7 +142,7 @@ def inspect_and_aggregate_year(
             "exporter_lon": coord["lon"] if coord else None,
             "coord_source": coord["coord_source"] if coord else "Unavailable",
             "value_usd": round(val_usd, 2),
-            "share_pct": round(shares[p_code], 4),
+            "share_pct": round(shares_of_total[p_code], 4),
             "chokepoints": route["chokepoints"],
             "alternative_routes": route["alternative_routes"],
             "route_status": route["route_status"],
@@ -135,25 +151,33 @@ def inspect_and_aggregate_year(
             "assumption_note": route["assumption_note"],
         })
 
-    # Only primary confirmed chokepoint corridors enter chokepoint_exposed_share
-    # so alternative routes are NEVER counted 100% against every chokepoint.
+    mapped_route_pct = round((mapped_primary_value / total_imports) * 100.0, 2) if total_imports > 0 else 0.0
+    alternative_route_pct = round((alternative_cp_value / total_imports) * 100.0, 2) if total_imports > 0 else 0.0
+    unknown_route_pct = round((unknown_route_value / total_imports) * 100.0, 2) if total_imports > 0 else 0.0
     primary_cp_share = (primary_cp_value / total_imports) if total_imports > 0 else None
+
     composite_risk = compute_composite_risk(
         hhi_score=hhi,
         import_to_gdp_pct=import_to_gdp_pct,
         chokepoint_exposed_share=primary_cp_share,
     )
-
-    world_diff_pct = None
-    if filtered.world_reported_usd and filtered.world_reported_usd > 0:
-        world_diff_pct = round(
-            ((total_imports - filtered.world_reported_usd) / filtered.world_reported_usd) * 100.0,
-            4,
+    if (unknown_route_pct + undisclosed_share_pct) >= 50.0:
+        composite_risk["route_coverage_warning"] = (
+            f"{unknown_route_pct:.2f}% of trade has Unknown routes and {undisclosed_share_pct:.2f}% "
+            f"has Undisclosed partners; unmapped/undisclosed trade must not be interpreted as low transit risk."
         )
 
+    is_confidential = (named_sum <= 0 and has_world_total)
+    profile_status = "confidential_partners" if is_confidential else "ok"
+    profile_reason = (
+        f"World import total (${total_imports:,.0f}) reported under confidential/unspecified partner aggregates (e.g. Areas, nes); 0 named partners."
+        if is_confidential
+        else None
+    )
+
     return {
-        "status": "ok",
-        "reason": None,
+        "status": profile_status,
+        "reason": profile_reason,
         "iso3": reporter_iso3,
         "name": reporter_name,
         "lat": reporter_coords[0],
@@ -168,28 +192,25 @@ def inspect_and_aggregate_year(
         "chokepoint_latest_date": chokepoint_latest_date,
         "temporal_discrepancy_note": TEMPORAL_DISCREPANCY_NOTE,
         "total_imports_usd": round(total_imports, 2),
-        "world_reported_usd": (
-            round(filtered.world_reported_usd, 2)
-            if filtered.world_reported_usd is not None
-            else None
-        ),
-        "world_diff_pct": world_diff_pct,
+        "total_source": "comtrade_world_partner0" if has_world_total else "named_partner_sum_fallback",
+        "world_reported_usd": round(world_total, 2) if has_world_total else None,
+        "named_partner_total_usd": round(named_total, 2),
+        "coverage_pct": coverage_pct,
+        "undisclosed_usd": undisclosed_usd,
+        "undisclosed_share_pct": undisclosed_share_pct,
+        "undisclosed_label": "Undisclosed / unspecified",
         "partner_count": len(all_partners),
         "hhi_score": hhi,
+        "hhi_status": hhi_status,
+        "hhi_reason": hhi_reason,
         "import_to_gdp_pct": import_to_gdp_pct,
         "chokepoint_exposed_share_pct": (
             round(primary_cp_share * 100.0, 2) if primary_cp_share is not None else None
         ),
-        "alternative_route_share_pct": (
-            round((alternative_cp_value / total_imports) * 100.0, 2) if total_imports > 0 else 0.0
-        ),
-        "unknown_route_share_pct": (
-            round((unknown_route_value / total_imports) * 100.0, 2) if total_imports > 0 else 0.0
-        ),
+        "mapped_route_pct": mapped_route_pct,
+        "alternative_route_pct": alternative_route_pct,
+        "unknown_route_pct": unknown_route_pct,
         "unknown_route_usd": round(unknown_route_value, 2),
-        "mapped_route_coverage_pct": (
-            round((mapped_primary_value / total_imports) * 100.0, 2) if total_imports > 0 else 0.0
-        ),
         "composite_risk": composite_risk,
         "top_suppliers": all_partners[:TOP_SUPPLIERS_LIMIT],
         "all_partners": all_partners,
@@ -207,12 +228,6 @@ def inspect_and_aggregate_year(
 
 
 def estimate_d1_rows_written(dataset: dict[str, Any]) -> dict[str, Any]:
-    """
-    Estimate Cloudflare D1 rows written for full seed load, including index entries.
-    In SQLite/D1, every row insert writes 1 table row + 1 index entry per secondary index.
-    """
-    countries_rows = len(dataset.get("reporters", {}))
-    # Plus unique partner countries stored in countries table
     partner_isos = {
         p["exporter_iso3"]
         for prof in dataset.get("profiles", [])
@@ -220,27 +235,18 @@ def estimate_d1_rows_written(dataset: dict[str, Any]) -> dict[str, Any]:
     }
     total_country_rows = len(set(v["iso3"] for v in dataset.get("reporters", {}).values()) | partner_isos)
     commodities_rows = len(dataset.get("commodities", {}))
-    # trade_flows: top_suppliers / all_partners per profile (e.g. storing all_partners or top N)
     trade_flow_rows = sum(len(prof.get("all_partners", [])) for prof in dataset.get("profiles", []))
-    country_gdp_rows = len(dataset.get("profiles", []))  # reporter-year-commodity summary / GDP rows
+    country_gdp_rows = len(dataset.get("profiles", []))
     chokepoint_rows = len(dataset.get("chokepoints", []))
     chokepoint_daily_rows = len(dataset.get("chokepoint_daily", []))
     route_mapping_rows = len(json.loads(ROUTE_MAPPING_FILE.read_text(encoding="utf-8")).get("routes", []))
     ingestion_run_rows = len(dataset.get("ingestion_statuses", []))
 
-    # Table row counts + planned secondary indexes per table:
-    # countries (0 extra indexes beyond PK), commodities (0),
-    # trade_flows (2 indexes: importer+commodity+year, exporter),
-    # country_gdp (0 extra beyond composite PK),
-    # chokepoints (0 extra beyond PK),
-    # chokepoint_daily (1 index: date),
-    # route_mapping (1 index: origin+dest),
-    # ingestion_runs (1 index: status)
     breakdown = {
         "countries": {"rows": total_country_rows, "indexes": 0, "total_writes": total_country_rows},
         "commodities": {"rows": commodities_rows, "indexes": 0, "total_writes": commodities_rows},
         "trade_flows": {"rows": trade_flow_rows, "indexes": 2, "total_writes": trade_flow_rows * 3},
-        "country_metrics_gdp": {"rows": country_gdp_rows, "indexes": 1, "total_writes": country_gdp_rows * 2},
+        "country_gdp": {"rows": country_gdp_rows, "indexes": 1, "total_writes": country_gdp_rows * 2},
         "chokepoints": {"rows": chokepoint_rows, "indexes": 0, "total_writes": chokepoint_rows},
         "chokepoint_daily": {"rows": chokepoint_daily_rows, "indexes": 1, "total_writes": chokepoint_daily_rows * 2},
         "route_mapping": {"rows": route_mapping_rows, "indexes": 1, "total_writes": route_mapping_rows * 2},
@@ -446,7 +452,7 @@ def run_full_pipeline(refresh: bool = False) -> dict[str, Any]:
                         "reason": profile.get("reason"),
                         "retrieved_at": resp["retrieved_at"],
                     })
-                    if profile["status"] == "ok":
+                    if profile["status"] in ("ok", "confidential_partners"):
                         profiles.append(profile)
             except Exception as exc:
                 logger.error(
@@ -508,7 +514,7 @@ def run_full_pipeline(refresh: bool = False) -> dict[str, Any]:
     OUTPUT_DIR.mkdir(parents=True, exist_ok=True)
     out_file = OUTPUT_DIR / "geoterminal_dataset.json"
     out_file.write_text(json.dumps(dataset, indent=2), encoding="utf-8")
-    logger.info("Saved full dataset to %s (%d ok profiles)", out_file, len(profiles))
+    logger.info("Saved full dataset to %s (%d profiles)", out_file, len(profiles))
     return dataset
 
 

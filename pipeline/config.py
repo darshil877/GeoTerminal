@@ -44,6 +44,7 @@ PORTWATCH_KEEP_DAYS = 400
 
 # Top suppliers kept per country/commodity/year AFTER computing HHI over ALL partners
 TOP_SUPPLIERS_LIMIT = 10
+HHI_MIN_COVERAGE_PCT = 95.0
 
 COMMODITIES = {
     "270900": {"name": "Crude Petroleum Oil", "sector": "Energy"},

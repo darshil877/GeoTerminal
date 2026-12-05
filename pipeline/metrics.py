@@ -107,17 +107,64 @@ def filter_bilateral_rows(
     )
 
 
-def compute_partner_shares(partner_totals: dict[Any, float]) -> tuple[float, dict[Any, float]]:
+def compute_partner_shares(
+    partner_totals: dict[Any, float],
+    world_total_usd: Optional[float] = None,
+) -> tuple[float, float, float, dict[Any, float], dict[Any, float]]:
     """
-    Compute total imports and percentage share (0..100) for every partner.
-    Returns (total_imports, shares_pct_dict). If total <= 0, returns (0.0, {}).
+    Compute total imports (World total if provided, else sum of named partners),
+    named partner total, coverage_pct (named / total * 100), shares over total_imports,
+    and shares over named_partner_total (for HHI calculation).
+
+    Returns:
+        (total_imports_usd, named_partner_total_usd, coverage_pct,
+         shares_of_total_pct, shares_of_named_pct)
     """
     positive = {k: float(v) for k, v in partner_totals.items() if v is not None and float(v) > 0}
-    total = sum(positive.values())
-    if total <= 0:
-        return 0.0, {}
-    shares = {k: (v / total) * 100.0 for k, v in positive.items()}
-    return total, shares
+    named_total = sum(positive.values())
+    total_imports = float(world_total_usd) if (world_total_usd is not None and float(world_total_usd) > 0) else named_total
+
+    if total_imports <= 0:
+        return 0.0, 0.0, 0.0, {}, {}
+
+    coverage_pct = min(100.0, (named_total / total_imports) * 100.0)
+    shares_of_total = {k: (v / total_imports) * 100.0 for k, v in positive.items()}
+    shares_of_named = (
+        {k: (v / named_total) * 100.0 for k, v in positive.items()}
+        if named_total > 0
+        else {}
+    )
+    return total_imports, named_total, round(coverage_pct, 4), shares_of_total, shares_of_named
+
+
+def evaluate_hhi(
+    shares_of_named_pct: dict[Any, float],
+    coverage_pct: float,
+    min_coverage_pct: float = 95.0,
+) -> tuple[Optional[float], str, str]:
+    """
+    Calculate HHI over named partners only if partner coverage >= min_coverage_pct (95%).
+    Below 95%, HHI is unavailable (None) with an explicit reason.
+    """
+    if coverage_pct <= 0.0 or not shares_of_named_pct:
+        return (
+            None,
+            "confidential_partners",
+            "All partner origins reported under confidential/unspecified aggregates (0.00% named coverage; < 95% threshold).",
+        )
+    if coverage_pct < min_coverage_pct:
+        undisclosed_pct = max(0.0, 100.0 - coverage_pct)
+        return (
+            None,
+            "unreliable_low_coverage",
+            f"Named partner coverage is {coverage_pct:.2f}% (< {min_coverage_pct:.0f}% reliability threshold); {undisclosed_pct:.2f}% is undisclosed/unspecified.",
+        )
+    hhi = compute_hhi(shares_of_named_pct)
+    return (
+        hhi,
+        "ok",
+        f"Calculated over named bilateral partners ({coverage_pct:.2f}% coverage of World total).",
+    )
 
 
 def compute_hhi(shares_pct: dict[Any, float]) -> Optional[float]:
