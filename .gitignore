@@ -1,0 +1,33 @@
+# Dependencies
+node_modules/
+**/node_modules/
+
+# Build outputs
+dist/
+dist-ssr/
+**/dist/
+**/dist-ssr/
+
+# Python virtual environments and caches
+venv/
+.venv/
+__pycache__/
+*.pyc
+
+# Environment and secrets
+.env
+.env.*
+**/.env
+**/.env.*
+.dev.vars
+**/.dev.vars
+
+# Cloudflare Wrangler
+.wrangler/
+**/.wrangler/
+
+# Logs and OS/editor files
+logs/
+*.log
+.DS_Store
+Thumbs.db
